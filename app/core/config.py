@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     # OpenRouter / AI API Configuration
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1/chat/completions"
-    OPENROUTER_MODEL: str = "openrouter/free"
+    OPENROUTER_MODEL: str = "meta-llama/llama-3.3-70b-instruct"
     OPENAI_API_KEY: str = ""
 
     # CORS Configuration

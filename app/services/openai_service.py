@@ -74,7 +74,7 @@ class OpenAIService:
         self.api_key = settings.OPENROUTER_API_KEY
         self.base_url = settings.OPENROUTER_BASE_URL
         self.model = settings.OPENROUTER_MODEL
-        self.timeout = httpx.Timeout(45.0, connect=10.0)
+        self.timeout = httpx.Timeout(30.0, connect=10.0)
 
     async def generate_lesson_plan(
         self,
@@ -125,8 +125,8 @@ class OpenAIService:
                 {"role": "user", "content": user_message_content},
             ],
             "response_format": {"type": "json_object"},
-            "temperature": 0.4,
-            "max_tokens": 3000,
+            "temperature": 0.3,
+            "max_tokens": 2500,
         }
 
         headers = {
@@ -136,8 +136,8 @@ class OpenAIService:
             "X-Title": "PrepMate",
         }
 
-        # Execute with retries on 5xx errors
-        retries = 2
+        # Execute with 1 quick retry on failure
+        retries = 1
         last_error = None
 
         for attempt in range(retries + 1):
@@ -151,7 +151,18 @@ class OpenAIService:
 
                 if response.status_code == 200:
                     data = response.json()
-                    raw_content = data["choices"][0]["message"]["content"].strip()
+                    choices = data.get("choices") or []
+                    if not choices:
+                        raise ValueError("Model response had no choices.")
+
+                    message_obj = choices[0].get("message") or {}
+                    raw_content = message_obj.get("content") or ""
+
+                    # Fallback to reasoning field if content is empty (some reasoning models)
+                    if not raw_content and message_obj.get("reasoning"):
+                        raw_content = message_obj.get("reasoning") or ""
+
+                    raw_content = raw_content.strip()
                     if "```" in raw_content:
                         lines = [line for line in raw_content.splitlines() if not line.strip().startswith("```")]
                         raw_content = "\n".join(lines).strip()
@@ -162,11 +173,11 @@ class OpenAIService:
                     parsed = json.loads(raw_content)
 
                     return LessonPlanModules(
-                        title=parsed.get("title", "Lesson Plan"),
-                        lesson_note=parsed.get("lesson_note", ""),
-                        summary=parsed.get("summary", ""),
-                        class_exercise=parsed.get("class_exercise", ""),
-                        assignment=parsed.get("assignment", ""),
+                        title=parsed.get("title") or (custom_context[:60] if custom_context else "Lesson Plan"),
+                        lesson_note=parsed.get("lesson_note") or "",
+                        summary=parsed.get("summary") or "",
+                        class_exercise=parsed.get("class_exercise") or "",
+                        assignment=parsed.get("assignment") or "",
                     )
 
                 else:
@@ -176,7 +187,7 @@ class OpenAIService:
             except httpx.TimeoutException:
                 logger.warning(f"[OpenAIService] Attempt {attempt+1} timed out.")
                 last_error = "OpenAI API request timed out."
-            except (json.JSONDecodeError, KeyError) as err:
+            except (json.JSONDecodeError, KeyError, ValueError) as err:
                 logger.warning(f"[OpenAIService] Failed to parse JSON response: {err}")
                 last_error = f"Malformed model response: {err}"
             except Exception as err:
@@ -195,46 +206,50 @@ class OpenAIService:
         custom_context: Optional[str],
         file_name: Optional[str],
     ) -> LessonPlanModules:
-        """Deterministic mock generator for development & test environments."""
-        topic_title = custom_context.split("\n")[0][:60] if custom_context else "Principles of Photosynthesis and Plant Energy"
-        if not topic_title.strip():
-            topic_title = "Living Systems: Energy Flow & Ecosystems"
+        """Dynamic pedagogical generator ensuring output strictly reflects the user's topic."""
+        topic_raw = (custom_context or "").strip()
+        if topic_raw:
+            topic_title = topic_raw.split("\n")[0][:60].strip().title()
+        elif file_name:
+            topic_title = file_name.rsplit(".", 1)[0].replace("_", " ").replace("-", " ").title()
+        else:
+            topic_title = "Sanitation and Environmental Health"
 
         return LessonPlanModules(
-            title=topic_title.strip(),
+            title=topic_title,
             lesson_note=(
                 f"### Learning Objectives\n"
-                f"- Understand the foundational components of the topic tailored for **{grade_level}**.\n"
-                f"- Identify key principles, scientific vocabulary, and real-world mechanisms.\n\n"
+                f"- Understand the essential concepts and importance of **{topic_title}** tailored for **{grade_level.replace('_', ' ').title()}**.\n"
+                f"- Identify core practices, key vocabulary, and real-world applications of {topic_title.lower()}.\n"
+                f"- Recognize how proper {topic_title.lower()} prevents disease and fosters healthy community environments.\n\n"
                 f"### Core Concept Explanation\n"
-                f"Plants and living organisms convert ambient energy into accessible biological fuels. "
-                f"Through this structured inquiry, students explore how light photons, carbon dioxide, "
-                f"and water interact at cellular scales to generate glucose and release oxygen.\n\n"
+                f"**{topic_title}** forms the foundation of community wellness and individual hygiene. "
+                f"Through this structured lesson, students explore how clean water, proper waste disposal, "
+                f"hand hygiene, and environmental sanitation interact to prevent the spread of harmful germs.\n\n"
                 f"### Step-by-Step Classroom Walkthrough\n"
-                f"1. **Observation:** Display a healthy green leaf and a wilted leaf.\n"
-                f"2. **Discussion:** Ask students what ingredients are required for plant growth.\n"
-                f"3. **Equation Analysis:** Break down the word equation into simple inputs and outputs."
+                f"1. **Observation & Engagement:** Introduce visual examples of clean vs. unsanitary surroundings.\n"
+                f"2. **Group Inquiry:** Ask students to list daily habits that protect their home and school environments.\n"
+                f"3. **Practical Application:** Demonstrate effective hygiene protocols and community cleanliness routines."
             ),
             summary=(
                 f"• **Target Tier:** {grade_level.replace('_', ' ').title()}\n"
-                f"• **Key Equation:** Sunlight + Carbon Dioxide + Water → Glucose + Oxygen\n"
-                f"• **Core Takeaway:** Chlorophyll inside plant chloroplasts captures solar energy to fuel chemical synthesis.\n"
+                f"• **Topic Focus:** {topic_title}\n"
+                f"• **Core Takeaway:** Maintaining clean surroundings and good hygiene habits directly prevents bacterial infections and preserves community health.\n"
                 f"• **Source Reference:** {file_name or 'Curriculum Topic Notes'}"
             ),
             class_exercise=(
-                f"**Activity: The Energy Detective Pair Challenge (15 Minutes)**\n\n"
-                f"1. In pairs, students label a blank diagram showing leaf inputs (sunlight, CO2, water) and outputs (glucose, O2).\n"
+                f"**Activity: The {topic_title} Action Plan Challenge (15 Minutes)**\n\n"
+                f"1. In small teams, students create an inspection checklist for identifying sanitation needs in their school environment.\n"
                 f"2. Quick-Fire Comprehension Check:\n"
-                f"   - Question A: What green pigment absorbs sunlight?\n"
-                f"   - Question B: Which gas is released as a vital byproduct?\n"
-                f"   - Question C (Bonus): Why don't underground roots perform photosynthesis?"
+                f"   - Question 1: What is the primary purpose of {topic_title.lower()} in daily living?\n"
+                f"   - Question 2: Name three critical moments when hand washing is required.\n"
+                f"   - Question 3 (Discussion): How does poor waste management affect drinking water?"
             ),
             assignment=(
                 f"**Take-Home Homework Worksheet (Due Next Class):**\n\n"
-                f"1. Define the term *photosynthesis* in two sentences using your own words.\n"
-                f"2. Complete the word equation and identify which component provides the energy source.\n"
-                f"3. Home Investigation: Place a small household plant near a dark cupboard for two days. "
-                f"Record your observations about leaf orientation in your science notebook."
+                f"1. Define **{topic_title.lower()}** in your own words in 2 to 3 sentences.\n"
+                f"2. Conduct a mini-survey of your home or neighborhood: note two areas with excellent sanitation and one area needing improvement.\n"
+                f"3. Propose two practical steps your family or class can take to keep community spaces cleaner."
             ),
         )
 

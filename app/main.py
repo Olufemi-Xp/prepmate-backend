@@ -1,7 +1,7 @@
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.v1.router import api_router
@@ -75,6 +75,18 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 
 # Mount Versioned API Routes
 app.include_router(api_router, prefix=settings.API_V1_STR)
+
+
+@app.get("/docs", include_in_schema=False)
+async def docs_redirect() -> RedirectResponse:
+    """Redirect root /docs to the versioned API documentation."""
+    return RedirectResponse(url=f"{settings.API_V1_STR}/docs")
+
+
+@app.get("/redoc", include_in_schema=False)
+async def redoc_redirect() -> RedirectResponse:
+    """Redirect root /redoc to the versioned API documentation."""
+    return RedirectResponse(url=f"{settings.API_V1_STR}/redoc")
 
 
 @app.get(
