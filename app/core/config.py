@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1/chat/completions"
     OPENROUTER_MODEL: str = "meta-llama/llama-3.3-70b-instruct"
+    OPENROUTER_VISION_MODEL: str = "google/gemini-2.5-flash-lite"
     OPENAI_API_KEY: str = ""
 
     # CORS Configuration

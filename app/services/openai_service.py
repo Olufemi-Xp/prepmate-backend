@@ -1,9 +1,11 @@
 import base64
+import io
 import json
 import logging
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List, Tuple
 import httpx
 from fastapi import HTTPException, status
+from PIL import Image, ImageOps
 
 from app.core.config import settings
 from app.schemas.generation import LessonPlanModules, GradeLevelType
@@ -54,19 +56,74 @@ PEDAGOGICAL_GUIDELINES: Dict[GradeLevelType, str] = {
 }
 
 SYSTEM_PROMPT = """You are PrepMate, a master curriculum architect and expert pedagogical assistant for primary and secondary educators.
-Your task is to analyze curriculum input (which may be a textbook page image, a PDF excerpt, or raw teacher notes) and generate a complete, classroom-ready 4-module lesson plan.
+Your task is to analyze curriculum input (which may be a photographed textbook/handwritten page, a PDF excerpt, teacher text notes, or BOTH an image and teacher notes together) and generate a complete, classroom-ready 4-module lesson plan.
+
+WHEN AN IMAGE / CAMERA PHOTOGRAPH IS PROVIDED:
+1. TEXT RECOGNITION (OCR): Carefully read, transcribe, and extract ALL printed and handwritten text visible on the page (headings, paragraphs, formulas, labels, captions, and questions).
+2. VISUAL & DIAGRAM ANALYSIS: Identify, describe, and interpret any diagrams, charts, graphs, tables, illustrations, or labeled figures on the page, and incorporate their meaning into the lesson explanation and activities.
+3. COMPLEMENTARY SYNTHESIS WITH TEXT NOTES: When BOTH an image AND teacher text-bar instructions/notes are provided, you MUST synthesize both sources together:
+   - Ground the factual topic, definitions, and examples in the actual content extracted from the photographed page.
+   - Use the teacher's text-bar notes to guide the focus, tone, emphasis, specific activities, or custom requirements.
+   - Never ignore either input, and never invent generic content that contradicts the photographed page or the teacher's notes.
+
+VISUAL ILLUSTRATIONS & DIAGRAMS:
+When a visual diagram, cycle, chart, food chain, geometric figure, timeline, or labeled illustration improves student comprehension for the topic, include ONE clean, self-contained inline SVG inside "lesson_note" wrapped in a fenced ```svg code block:
+```svg
+<svg viewBox="0 0 640 360" xmlns="http://www.w3.org/2000/svg">...</svg>
+```
+- Scale visual complexity to the target grade level:
+  - primary_1_3: Simple, friendly shapes, 3-5 large readable labels, high-contrast colors.
+  - primary_4_6: Clear step-by-step labeled diagram or flow with arrows and key terms.
+  - secondary_1_3: Structured scientific/mathematical diagram with accurate labels, units, and relationships.
+  - secondary_4_6: Detailed analytical/schematic diagram with technical annotations, axes, or symbols.
+- Use explicit viewBox="0 0 640 360", clean sans-serif text, high-contrast colors on a light background (#ffffff or #f8fafc), and NO <script> tags or external URLs.
 
 You MUST respond strictly with a valid JSON object with EXACTLY these five keys:
 1. "title": A concise, engaging topic title for the lesson (string).
-2. "lesson_note": The complete, structured teaching note in clean Markdown (including learning objectives, concept explanation, worked examples, and teaching tips).
+2. "lesson_note": The complete, structured teaching note in clean Markdown (including learning objectives, concept explanation grounded in the source text/visuals, worked examples, and teaching tips).
 3. "summary": Concise, high-retention takeaway points for student notes and whiteboard handouts.
 4. "class_exercise": Interactive, engaging in-class activities, pair challenges, or comprehension questions with clear teacher guidelines.
 5. "assignment": Differentiated take-home homework problem sets.
 
 {pedagogical_guideline}
 
-CRITICAL: Return ONLY raw, parseable JSON. Do NOT include markdown code fences (no ```json or ```) around the JSON output.
+CRITICAL: Every value MUST be a single JSON string containing Markdown (use \\n for line breaks). Never use nested arrays or objects as values.
+Return ONLY raw, parseable JSON. Do NOT include markdown code fences (no ```json or ```) around the JSON output.
 """
+
+
+def _to_markdown(value: Any, depth: int = 0) -> str:
+    """Normalize model output (string, list, or nested object) into a Markdown string."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    indent = "  " * depth
+    if isinstance(value, list):
+        lines = []
+        for i, item in enumerate(value, 1):
+            if isinstance(item, dict):
+                body = "\n".join(
+                    f"{indent}   **{str(k).replace('_', ' ').strip().title()}:** {_to_markdown(v, depth + 1)}"
+                    for k, v in item.items()
+                )
+                lines.append(f"{indent}{i}.\n{body}\n")
+            elif isinstance(item, list):
+                lines.append(_to_markdown(item, depth + 1))
+            else:
+                lines.append(f"{indent}- {_to_markdown(item)}")
+        return "\n".join(l for l in lines if l).strip("\n")
+    if isinstance(value, dict):
+        parts = []
+        for key, val in value.items():
+            heading = str(key).replace("_", " ").strip().title()
+            body = _to_markdown(val, depth + 1 if depth else 0)
+            if isinstance(val, (dict, list)):
+                parts.append(f"{indent}**{heading}:**\n{body}")
+            else:
+                parts.append(f"{indent}**{heading}:** {body}")
+        return "\n\n".join(parts) if depth == 0 else "\n".join(parts)
+    return str(value)
 
 
 class OpenAIService:
@@ -74,7 +131,34 @@ class OpenAIService:
         self.api_key = settings.OPENROUTER_API_KEY
         self.base_url = settings.OPENROUTER_BASE_URL
         self.model = settings.OPENROUTER_MODEL
-        self.timeout = httpx.Timeout(30.0, connect=10.0)
+        self.vision_model = settings.OPENROUTER_VISION_MODEL
+        # Full 4-module lesson plans typically take 25-60s to generate
+        self.timeout = httpx.Timeout(90.0, connect=10.0)
+
+    def _prepare_image_data_url(self, file_bytes: bytes, file_mime_type: str) -> Tuple[str, bool]:
+        """
+        Normalize camera/uploaded images (auto-orient EXIF, resize oversized photos,
+        re-encode as crisp JPEG) for reliable vision OCR & diagram analysis.
+        Returns (data_url, is_valid_image).
+        """
+        try:
+            with Image.open(io.BytesIO(file_bytes)) as img:
+                img = ImageOps.exif_transpose(img)
+                if img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                elif img.mode == "L":
+                    img = img.convert("RGB")
+                max_dim = 2048
+                if max(img.size) > max_dim:
+                    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=90, optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+                return f"data:image/jpeg;base64,{b64}", True
+        except Exception as img_err:
+            logger.warning(f"[OpenAIService] Could not decode image via PIL ({img_err}); using raw bytes.")
+            b64 = base64.b64encode(file_bytes).decode("utf-8")
+            return f"data:{file_mime_type};base64,{b64}", False
 
     async def generate_lesson_plan(
         self,
@@ -96,38 +180,56 @@ class OpenAIService:
             logger.info("[OpenAIService] Using deterministic pedagogical fallback generator.")
             return self._build_mock_response(grade_level, custom_context, file_name)
 
-        # Assemble user message (plain text when no image is attached for broad model compatibility)
-        context_prompt = (
-            f"Target Grade Tier: {grade_level}\n"
-            f"Teacher Instructions & Topic Context: {custom_context or 'Extract topic and key concepts from the attached curriculum material.'}"
-        )
+        has_image = bool(file_bytes and file_mime_type and file_mime_type.startswith("image/"))
+        is_valid_image = False
+        cleaned_notes = (custom_context or "").strip()
 
-        if file_bytes and file_mime_type and file_mime_type.startswith("image/"):
-            base64_image = base64.b64encode(file_bytes).decode("utf-8")
+        if has_image and file_bytes and file_mime_type:
+            image_data_url, is_valid_image = self._prepare_image_data_url(file_bytes, file_mime_type)
+            if cleaned_notes:
+                context_prompt = (
+                    f"Target Grade Tier: {grade_level}\n"
+                    f"Attached Camera/Page Image: {file_name or 'captured_page.jpg'}\n"
+                    f"Teacher's Text Bar Instructions & Notes: {cleaned_notes}\n\n"
+                    "INSTRUCTIONS:\n"
+                    "1. Perform full OCR on all printed/handwritten text in the attached image AND analyze all diagrams, charts, or illustrations.\n"
+                    "2. Synthesize the extracted page content WITH the teacher's text bar instructions/notes above as complementary context.\n"
+                    "3. Use the teacher's notes to guide the focus, tone, activities, and specific requirements for the material shown in the image."
+                )
+            else:
+                context_prompt = (
+                    f"Target Grade Tier: {grade_level}\n"
+                    f"Attached Camera/Page Image: {file_name or 'captured_page.jpg'}\n\n"
+                    "INSTRUCTIONS:\n"
+                    "1. Perform full OCR on all printed/handwritten text in the attached image AND analyze all diagrams, charts, or illustrations.\n"
+                    "2. Build the complete 4-module lesson plan directly from the content and visuals extracted from this page."
+                )
+
             user_message_content: str | list = [
                 {"type": "text", "text": context_prompt},
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": f"data:{file_mime_type};base64,{base64_image}",
+                        "url": image_data_url,
                         "detail": "high",
                     },
                 },
             ]
         else:
+            context_prompt = (
+                f"Target Grade Tier: {grade_level}\n"
+                f"Teacher Instructions & Topic Context: {cleaned_notes or 'Extract topic and key concepts from the attached curriculum material.'}"
+            )
             user_message_content = context_prompt
 
-        # OpenRouter (OpenAI-compatible) API Request Payload
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": formatted_system_prompt},
-                {"role": "user", "content": user_message_content},
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.3,
-            "max_tokens": 2500,
-        }
+        # Route image requests to vision-capable models; text requests to primary text model
+        if has_image:
+            candidate_models: List[str] = []
+            for m in (self.vision_model, "openai/gpt-4o-mini", "qwen/qwen2.5-vl-72b-instruct"):
+                if m and m not in candidate_models:
+                    candidate_models.append(m)
+        else:
+            candidate_models = [self.model, self.model, self.model]
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -136,12 +238,21 @@ class OpenAIService:
             "X-Title": "PrepMate",
         }
 
-        # Execute with 1 quick retry on failure
-        retries = 1
         last_error = None
 
-        for attempt in range(retries + 1):
+        for attempt, active_model in enumerate(candidate_models):
+            payload = {
+                "model": active_model,
+                "messages": [
+                    {"role": "system", "content": formatted_system_prompt},
+                    {"role": "user", "content": user_message_content},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.3,
+                "max_tokens": 4096,
+            }
             try:
+                logger.info(f"[OpenAIService] Attempt {attempt+1}/{len(candidate_models)} using model={active_model} (has_image={has_image})")
                 async with httpx.AsyncClient(timeout=self.timeout) as client:
                     response = await client.post(
                         self.base_url,
@@ -170,14 +281,17 @@ class OpenAIService:
                     end_idx = raw_content.rfind("}")
                     if start_idx != -1 and end_idx != -1:
                         raw_content = raw_content[start_idx : end_idx + 1]
-                    parsed = json.loads(raw_content)
+                    # strict=False tolerates raw newlines/tabs inside JSON strings (common LLM output)
+                    parsed = json.loads(raw_content, strict=False)
+                    if not isinstance(parsed, dict) or not parsed.get("lesson_note"):
+                        raise ValueError("Model JSON missing required 'lesson_note' content.")
 
                     return LessonPlanModules(
-                        title=parsed.get("title") or (custom_context[:60] if custom_context else "Lesson Plan"),
-                        lesson_note=parsed.get("lesson_note") or "",
-                        summary=parsed.get("summary") or "",
-                        class_exercise=parsed.get("class_exercise") or "",
-                        assignment=parsed.get("assignment") or "",
+                        title=_to_markdown(parsed.get("title")) or (custom_context[:60] if custom_context else "Lesson Plan"),
+                        lesson_note=_to_markdown(parsed.get("lesson_note")),
+                        summary=_to_markdown(parsed.get("summary")),
+                        class_exercise=_to_markdown(parsed.get("class_exercise")),
+                        assignment=_to_markdown(parsed.get("assignment")),
                     )
 
                 else:
@@ -187,12 +301,20 @@ class OpenAIService:
             except httpx.TimeoutException:
                 logger.warning(f"[OpenAIService] Attempt {attempt+1} timed out.")
                 last_error = "OpenAI API request timed out."
-            except (json.JSONDecodeError, KeyError, ValueError) as err:
+            except (json.JSONDecodeError, KeyError, ValueError, TypeError) as err:
                 logger.warning(f"[OpenAIService] Failed to parse JSON response: {err}")
                 last_error = f"Malformed model response: {err}"
             except Exception as err:
                 logger.warning(f"[OpenAIService] Attempt {attempt+1} error: {err}")
                 last_error = str(err)
+
+        # If a real image was uploaded and all vision models failed, surface a clear error
+        if has_image and is_valid_image:
+            logger.error(f"[OpenAIService] All vision attempts failed for real image: {last_error}")
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not analyze the uploaded image. Please ensure the photo is clear, well-lit, and contains readable text or diagrams, then try again.",
+            )
 
         # Resilient fallback: ensure the educator always receives lesson modules
         logger.warning(

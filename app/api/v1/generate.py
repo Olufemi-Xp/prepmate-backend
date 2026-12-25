@@ -67,9 +67,31 @@ async def generate_lesson_plan_endpoint(
 
     if has_file and file:
         file_name = file.filename
-        file_mime_type = file.content_type or "application/octet-stream"
+        file_mime_type = (file.content_type or "application/octet-stream").lower().strip()
         file_bytes = await file.read()
         file_size = len(file_bytes)
+
+        if file_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="The uploaded file is empty (0 bytes). Please retake the photo or select another file.",
+            )
+
+        # Normalize MIME type from extension or magic bytes when client sends octet-stream
+        if file_mime_type in ("application/octet-stream", "") or not (
+            file_mime_type.startswith("image/") or file_mime_type == "application/pdf"
+        ):
+            lower_name = (file_name or "").lower()
+            if lower_name.endswith((".jpg", ".jpeg")) or file_bytes.startswith(b"\xff\xd8\xff"):
+                file_mime_type = "image/jpeg"
+            elif lower_name.endswith(".png") or file_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                file_mime_type = "image/png"
+            elif lower_name.endswith(".webp") or (
+                file_bytes.startswith(b"RIFF") and file_bytes[8:12] == b"WEBP"
+            ):
+                file_mime_type = "image/webp"
+            elif lower_name.endswith(".pdf") or file_bytes.startswith(b"%PDF"):
+                file_mime_type = "application/pdf"
 
         if file_mime_type.startswith("image/"):
             if file_size > MAX_IMAGE_BYTES:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import io
+import re
 from datetime import datetime
 from typing import List
 
@@ -49,6 +50,16 @@ def _add_docx_markdown_paragraph(doc: Document, text: str, style: str | None = N
     return p
 
 
+def _strip_svg_fences(content: str) -> str:
+    """Replace inline ```svg blocks with a clean note for Word/PDF text exports."""
+    return re.sub(
+        r"```svg\s*\n[\s\S]*?```",
+        "[Visual Diagram — view in PrepMate Lesson Planner]",
+        content or "",
+        flags=re.IGNORECASE,
+    )
+
+
 def _render_docx_section(doc: Document, title: str, content: str):
     """Render a module section into DOCX with headings and list formatting."""
     # Module heading
@@ -60,7 +71,7 @@ def _render_docx_section(doc: Document, title: str, content: str):
     for run in heading.runs:
         run.font.color.rgb = RGBColor(79, 70, 229)  # #4F46E5
 
-    for line in content.splitlines():
+    for line in _strip_svg_fences(content).splitlines():
         trimmed = line.strip()
         if not trimmed:
             continue
@@ -297,7 +308,7 @@ def generate_pdf(request: ExportPlanRequest) -> io.BytesIO:
 
     for mod_title, mod_content in modules:
         story.append(Paragraph(mod_title, module_header_style))
-        for line in mod_content.splitlines():
+        for line in _strip_svg_fences(mod_content).splitlines():
             trimmed = line.strip()
             if not trimmed:
                 continue
