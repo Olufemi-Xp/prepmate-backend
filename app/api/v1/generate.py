@@ -127,9 +127,14 @@ async def generate_lesson_plan_endpoint(
     if cleaned_subject:
         input_metadata["subject"] = cleaned_subject
     if file_bytes and file_mime_type and file_mime_type.startswith("image/"):
-        captured_url = openai_service.build_persisted_image_url(file_bytes, file_mime_type)
-        if captured_url:
-            input_metadata["captured_image_url"] = captured_url
+        cleaned_url, original_url, cleanup_applied = openai_service.build_persisted_image_urls(
+            file_bytes, file_mime_type
+        )
+        if cleaned_url:
+            input_metadata["captured_image_url"] = cleaned_url
+            input_metadata["image_cleanup_applied"] = cleanup_applied
+        if original_url:
+            input_metadata["original_image_url"] = original_url
 
     # 5. Build Database Record Model
     plan_id = str(uuid.uuid4())

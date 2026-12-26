@@ -5,7 +5,7 @@ import logging
 from typing import Optional, Dict, Any, List, Tuple
 import httpx
 from fastapi import HTTPException, status
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageFilter, ImageEnhance, ImageMath
 
 from app.core.config import settings
 from app.schemas.generation import LessonPlanModules, GradeLevelType
@@ -135,22 +135,53 @@ class OpenAIService:
         # Full 4-module lesson plans typically take 25-60s to generate
         self.timeout = httpx.Timeout(90.0, connect=10.0)
 
+    def _clean_textbook_pil(self, img: Image.Image) -> Image.Image:
+        """
+        Restore a photographed textbook page:
+        - Normalize uneven lighting, shadows, and yellowing via local background division
+        - Gently suppress faint smudges/stray marks while preserving all text, equations, and colored diagrams
+        - Sharpen edges for crisp readability
+        """
+        small_w = max(32, img.width // 8)
+        small_h = max(32, img.height // 8)
+        bg = (
+            img.resize((small_w, small_h), Image.Resampling.BILINEAR)
+            .filter(ImageFilter.MaxFilter(5))
+            .filter(ImageFilter.GaussianBlur(6))
+            .resize(img.size, Image.Resampling.BILINEAR)
+        )
+        normalized_channels = [
+            ImageMath.lambda_eval(
+                lambda a: a["convert"](a["min"](a["s"] * 252 / a["max"](a["b"], 32), 255), "L"),
+                s=src_ch,
+                b=bg_ch,
+            )
+            for src_ch, bg_ch in zip(img.split(), bg.split())
+        ]
+        cleaned = Image.merge("RGB", normalized_channels)
+        cleaned = ImageOps.autocontrast(cleaned, cutoff=(0.5, 1.5))
+        cleaned = ImageEnhance.Contrast(cleaned).enhance(1.12)
+        cleaned = cleaned.filter(ImageFilter.UnsharpMask(radius=1.2, percent=120, threshold=3))
+        return cleaned
+
     def _prepare_image_data_url(self, file_bytes: bytes, file_mime_type: str) -> Tuple[str, bool]:
         """
-        Normalize camera/uploaded images (auto-orient EXIF, resize oversized photos,
-        re-encode as crisp JPEG) for reliable vision OCR & diagram analysis.
+        Normalize camera/uploaded images (auto-orient EXIF, apply textbook cleanup,
+        resize oversized photos, re-encode as crisp JPEG) for reliable vision OCR & diagram analysis.
         Returns (data_url, is_valid_image).
         """
         try:
             with Image.open(io.BytesIO(file_bytes)) as img:
                 img = ImageOps.exif_transpose(img)
-                if img.mode not in ("RGB", "L"):
-                    img = img.convert("RGB")
-                elif img.mode == "L":
+                if img.mode != "RGB":
                     img = img.convert("RGB")
                 max_dim = 2048
                 if max(img.size) > max_dim:
                     img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                try:
+                    img = self._clean_textbook_pil(img)
+                except Exception as clean_err:
+                    logger.warning(f"[OpenAIService] Image cleanup skipped ({clean_err}); using oriented original.")
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=90, optimize=True)
                 b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
@@ -160,22 +191,37 @@ class OpenAIService:
             b64 = base64.b64encode(file_bytes).decode("utf-8")
             return f"data:{file_mime_type};base64,{b64}", False
 
-    def build_persisted_image_url(self, file_bytes: bytes, file_mime_type: str) -> Optional[str]:
-        """Create a compact JPEG data URL for persisting and rendering captured images in lesson plans."""
+    def build_persisted_image_urls(
+        self, file_bytes: bytes, file_mime_type: str
+    ) -> Tuple[Optional[str], Optional[str], bool]:
+        """
+        Produce (cleaned_data_url, original_data_url, cleanup_applied) for persisting in lesson metadata.
+        Falls back cleanly to the oriented original if cleanup fails.
+        """
         try:
             with Image.open(io.BytesIO(file_bytes)) as img:
                 img = ImageOps.exif_transpose(img)
                 if img.mode != "RGB":
                     img = img.convert("RGB")
-                max_dim = 1200
+                max_dim = 1400
                 if max(img.size) > max_dim:
                     img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=80, optimize=True)
-                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-                return f"data:image/jpeg;base64,{b64}"
+
+                orig_buf = io.BytesIO()
+                img.save(orig_buf, format="JPEG", quality=78, optimize=True)
+                orig_url = f"data:image/jpeg;base64,{base64.b64encode(orig_buf.getvalue()).decode('utf-8')}"
+
+                try:
+                    cleaned_img = self._clean_textbook_pil(img)
+                    clean_buf = io.BytesIO()
+                    cleaned_img.save(clean_buf, format="JPEG", quality=86, optimize=True)
+                    clean_url = f"data:image/jpeg;base64,{base64.b64encode(clean_buf.getvalue()).decode('utf-8')}"
+                    return clean_url, orig_url, True
+                except Exception as clean_err:
+                    logger.warning(f"[OpenAIService] Persisted cleanup failed ({clean_err}); falling back to original.")
+                    return orig_url, None, False
         except Exception:
-            return None
+            return None, None, False
 
     async def generate_lesson_plan(
         self,
