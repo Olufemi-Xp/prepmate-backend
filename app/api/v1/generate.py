@@ -31,6 +31,7 @@ MAX_PDF_BYTES = 15 * 1024 * 1024    # 15MB
 async def generate_lesson_plan_endpoint(
     grade_level: str = Form(..., description="Target grade level tier"),
     input_type: str = Form("text", description="Source modality: image, pdf, or text"),
+    subject: Optional[str] = Form(None, description="Optional subject area (e.g. Mathematics, Basic Science)"),
     custom_context: Optional[str] = Form(None, description="Optional teacher prompt or topic notes"),
     file: Optional[UploadFile] = File(None, description="Optional uploaded textbook photo or PDF"),
     current_user: AuthenticatedUser = Depends(get_current_user),
@@ -50,6 +51,7 @@ async def generate_lesson_plan_endpoint(
 
     # 2. Validate Source Material Exists
     cleaned_context = (custom_context or "").strip()
+    cleaned_subject = (subject or "").strip()[:80]
     has_file = file is not None and bool(file.filename)
     has_text = len(cleaned_context) >= 5
 
@@ -116,10 +118,18 @@ async def generate_lesson_plan_endpoint(
     modules = await openai_service.generate_lesson_plan(
         grade_level=grade_level,  # type: ignore
         custom_context=cleaned_context,
+        subject=cleaned_subject,
         file_bytes=file_bytes,
         file_mime_type=file_mime_type,
         file_name=file_name,
     )
+
+    if cleaned_subject:
+        input_metadata["subject"] = cleaned_subject
+    if file_bytes and file_mime_type and file_mime_type.startswith("image/"):
+        captured_url = openai_service.build_persisted_image_url(file_bytes, file_mime_type)
+        if captured_url:
+            input_metadata["captured_image_url"] = captured_url
 
     # 5. Build Database Record Model
     plan_id = str(uuid.uuid4())

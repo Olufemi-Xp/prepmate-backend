@@ -160,10 +160,28 @@ class OpenAIService:
             b64 = base64.b64encode(file_bytes).decode("utf-8")
             return f"data:{file_mime_type};base64,{b64}", False
 
+    def build_persisted_image_url(self, file_bytes: bytes, file_mime_type: str) -> Optional[str]:
+        """Create a compact JPEG data URL for persisting and rendering captured images in lesson plans."""
+        try:
+            with Image.open(io.BytesIO(file_bytes)) as img:
+                img = ImageOps.exif_transpose(img)
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                max_dim = 1200
+                if max(img.size) > max_dim:
+                    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=80, optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+                return f"data:image/jpeg;base64,{b64}"
+        except Exception:
+            return None
+
     async def generate_lesson_plan(
         self,
         grade_level: GradeLevelType,
         custom_context: Optional[str] = "",
+        subject: Optional[str] = "",
         file_bytes: Optional[bytes] = None,
         file_mime_type: Optional[str] = None,
         file_name: Optional[str] = None,
@@ -183,26 +201,30 @@ class OpenAIService:
         has_image = bool(file_bytes and file_mime_type and file_mime_type.startswith("image/"))
         is_valid_image = False
         cleaned_notes = (custom_context or "").strip()
+        cleaned_subject = (subject or "").strip()
+        subject_line = f"Subject Area: {cleaned_subject}\n" if cleaned_subject else ""
 
         if has_image and file_bytes and file_mime_type:
             image_data_url, is_valid_image = self._prepare_image_data_url(file_bytes, file_mime_type)
             if cleaned_notes:
                 context_prompt = (
+                    f"{subject_line}"
                     f"Target Grade Tier: {grade_level}\n"
                     f"Attached Camera/Page Image: {file_name or 'captured_page.jpg'}\n"
                     f"Teacher's Text Bar Instructions & Notes: {cleaned_notes}\n\n"
                     "INSTRUCTIONS:\n"
-                    "1. Perform full OCR on all printed/handwritten text in the attached image AND analyze all diagrams, charts, or illustrations.\n"
-                    "2. Synthesize the extracted page content WITH the teacher's text bar instructions/notes above as complementary context.\n"
-                    "3. Use the teacher's notes to guide the focus, tone, activities, and specific requirements for the material shown in the image."
+                    "1. Perform full OCR on all printed/handwritten text in the attached image AND analyze all diagrams, symbols, charts, or illustrations.\n"
+                    "2. Synthesize the extracted page content WITH the teacher's text bar instructions/notes and Subject Area above as complementary context.\n"
+                    "3. The captured image will be embedded alongside every lesson module (Lesson Note, Summary, Class Exercise, Assignment). Explicitly reference the captured image's diagrams, symbols, labels, and figures in your explanations, simplified breakdowns, and student tasks."
                 )
             else:
                 context_prompt = (
+                    f"{subject_line}"
                     f"Target Grade Tier: {grade_level}\n"
                     f"Attached Camera/Page Image: {file_name or 'captured_page.jpg'}\n\n"
                     "INSTRUCTIONS:\n"
-                    "1. Perform full OCR on all printed/handwritten text in the attached image AND analyze all diagrams, charts, or illustrations.\n"
-                    "2. Build the complete 4-module lesson plan directly from the content and visuals extracted from this page."
+                    "1. Perform full OCR on all printed/handwritten text in the attached image AND analyze all diagrams, symbols, charts, or illustrations.\n"
+                    "2. The captured image will be embedded alongside every lesson module (Lesson Note, Summary, Class Exercise, Assignment). Build the 4-module lesson plan directly from this page and explicitly reference its visuals, diagrams, and symbols."
                 )
 
             user_message_content: str | list = [
@@ -217,6 +239,7 @@ class OpenAIService:
             ]
         else:
             context_prompt = (
+                f"{subject_line}"
                 f"Target Grade Tier: {grade_level}\n"
                 f"Teacher Instructions & Topic Context: {cleaned_notes or 'Extract topic and key concepts from the attached curriculum material.'}"
             )
